@@ -2,7 +2,7 @@ import "dotenv/config";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { createPublicClient, http, getAddress, parseAbiItem } from "viem";
+import { createPublicClient, http, getAddress, parseAbiItem, decodeEventLog, fallback } from "viem";
 import { base } from "viem/chains";
 import { openDb } from "./db";
 
@@ -87,7 +87,7 @@ if (indexStore === "json") {
 
 const client = createPublicClient({
   chain: base,
-  transport: http(env.RELAYER_BASE_RPC_URL),
+  transport: fallback([http(env.RELAYER_BASE_RPC_URL), http(process.env.FALLBACK_RPC_URL || "https://mainnet.base.org")]),
 });
 
 const intentExecutedEvent = parseAbiItem(
@@ -241,14 +241,67 @@ async function main() {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Blockscout log source (INDEX_SOURCE=blockscout): one cheap HTTP call per poll
+// instead of 10-block eth_getLogs chunks (which exhausted the Alchemy quota).
+// Inserts are idempotent (INSERT OR IGNORE on tx_hash+log_index).
+// ---------------------------------------------------------------------------
+const INTENT_EXECUTED_TOPIC0 = "0x0efa6f4065d1eea467a51548d2901a0dab677b1eeb7d2f432ae6fe375ba5dc26";
+async function mainBlockscout() {
+  const api = process.env.INDEX_BLOCKSCOUT_API ?? "https://base.blockscout.com/api";
+  const overlap = Number(process.env.INDEX_OVERLAP_BLOCKS ?? "300");
+  console.log("INDEXER_BOOT (blockscout)", new Date().toISOString(), "settlement:", settlement);
+  const s0 = indexStore === "sqlite" ? loadStateSqlite() : loadState();
+  let fromBlock = Number(s0?.lastProcessedBlock ?? env.INDEX_FROM_BLOCK ?? "0");
+  console.log("Starting from block:", fromBlock);
+  const seen = new Set<string>();
+  while (true) {
+    const url = `${api}?module=logs&action=getLogs&address=${settlement}&fromBlock=${fromBlock}&toBlock=latest&topic0=${INTENT_EXECUTED_TOPIC0}`;
+    const r = await withTimeout(fetch(url), 20000, "blockscout getLogs");
+    if (!r.ok) throw new Error(`blockscout HTTP ${r.status}`);
+    const j: any = await r.json();
+    const items: any[] = Array.isArray(j?.result) ? j.result : [];
+    if (j?.status !== "1" && !/no (records|logs)/i.test(String(j?.message ?? ""))) {
+      throw new Error(`blockscout: ${String(j?.message ?? "unexpected response")}`);
+    }
+    for (const l of items) {
+      const key = `${l.transactionHash}:${parseInt(l.logIndex, 16)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const d: any = decodeEventLog({ abi: [intentExecutedEvent], data: l.data, topics: l.topics });
+      const a: any = d.args;
+      const row = {
+        chainId: 8453,
+        blockNumber: parseInt(l.blockNumber, 16),
+        txHash: l.transactionHash,
+        logIndex: parseInt(l.logIndex, 16),
+        signer: a.signer, adapter: a.adapter, tokenIn: a.tokenIn, tokenOut: a.tokenOut,
+        amountIn: a.amountIn.toString(), amountOut: a.amountOut.toString(),
+        feePaid: a.feePaid.toString(), nonce: a.nonce.toString(),
+      };
+      if (indexStore === "sqlite") writeIntentSqlite(row); else appendJsonl(row);
+      console.log("IntentExecuted", row);
+    }
+    const head = Number(await withTimeout(client.getBlockNumber(), 15000, "getBlockNumber"));
+    const next = Math.max(fromBlock, head - overlap); // re-scan a small window each poll (idempotent)
+    if (indexStore === "sqlite") {
+      saveStateSqlite({ lastProcessedBlock: next });
+      db?.stmts.kvSet.run(KV_LAST_HEARTBEAT, String(Date.now()));
+    } else saveState({ lastProcessedBlock: next });
+    fromBlock = next;
+    await new Promise((res) => setTimeout(res, pollSeconds * 1000));
+  }
+}
+
 async function runForever() {
   // never exit on transient RPC/provider errors; back off and retry
   while (true) {
     try {
-      await main();
+      await (process.env.INDEX_SOURCE === "blockscout" ? mainBlockscout() : main());
     } catch (e: any) {
       const msg = String(e?.message || e);
-      console.error("indexer fatal:", msg);
+      console.error("indexer fatal:", msg.replace(/https?:\/\/\S+/g, "<rpc>"));
 
       // longer backoff for rate limits
       const is429 = msg.includes("429") || msg.toLowerCase().includes("too many requests");

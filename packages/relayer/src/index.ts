@@ -22,6 +22,7 @@ import {
   recoverAddress,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { fallback } from "viem";
 import { base } from "viem/chains";
 
 import { NonceStore } from "./nonces";
@@ -130,7 +131,7 @@ const intentExecutedEvent = parseAbiItem(
 function sendJson(res: any, status: number, obj: any) {
   const body = JSON.stringify(
     obj,
-    (_k, v) => (typeof v === "bigint" ? v.toString() : v),
+    (_k, v) => (typeof v === "bigint" ? v.toString() : typeof v === "string" ? v.replace(/https?:\/\/[^\s"']+/g, "<rpc>") : v),
     2
   );
   res.status(status);
@@ -359,12 +360,12 @@ const relayerAccount = privateKeyToAccount(env.RELAYER_PK as `0x${string}`);
 
 const publicClient = createPublicClient({
   chain: base,
-  transport: http(env.RELAYER_BASE_RPC_URL),
+  transport: fallback([http(env.RELAYER_BASE_RPC_URL), http(process.env.FALLBACK_RPC_URL || "https://mainnet.base.org")]),
 });
 
 const walletClient = createWalletClient({
   chain: base,
-  transport: http(env.RELAYER_BASE_RPC_URL),
+  transport: fallback([http(env.RELAYER_BASE_RPC_URL), http(process.env.FALLBACK_RPC_URL || "https://mainnet.base.org")]),
   account: relayerAccount,
 });
 

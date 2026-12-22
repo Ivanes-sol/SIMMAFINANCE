@@ -22,6 +22,7 @@ module.exports = {
       args: ["--import", "tsx", "src/indexIntentExecuted.ts"],
       env: {
         INDEX_STORE: "sqlite",
+        INDEX_SOURCE: "blockscout",
         RELAYER_DB_PATH: "./data/relayer.db",
         TRUST_PROXY: "false",
         CORS_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173",
