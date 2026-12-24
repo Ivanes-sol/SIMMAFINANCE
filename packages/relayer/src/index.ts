@@ -807,7 +807,19 @@ app.post("/v1/execute", async (req, res) => {
     }
 
     // Wait receipt
-    const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+    // Wait receipt. Resilient: a fallback RPC node can lag a few seconds behind the sequencer,
+    // so retry instead of reporting a trade that was already sent as failed.
+    let receipt: any = null;
+    for (let attempt = 0; attempt < 3 && !receipt; attempt++) {
+      try {
+        receipt = await publicClient.waitForTransactionReceipt({ hash: txHash, timeout: 45_000, pollingInterval: 1_000, retryCount: 10 });
+      } catch {
+        await new Promise((r) => setTimeout(r, 2_000));
+      }
+    }
+    if (!receipt) {
+      return sendJson(res, 202, { txHash, status: "pending", note: "Sent. Confirmation not seen yet; check the explorer." });
+    }
 
     // Parse IntentExecuted event (best-effort)
     let intentExecuted: any = null;
