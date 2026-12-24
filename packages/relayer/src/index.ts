@@ -23,6 +23,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { fallback } from "viem";
+import { decodeAbiParameters, encodePacked } from "viem";
 import { base } from "viem/chains";
 
 import { NonceStore } from "./nonces";
@@ -255,6 +256,57 @@ function buildSwapIntentDigest(
   );
 }
 
+// ---- Multi-hop routes (UniswapV3PathAdapter) ----
+// adapterData = abi.encode(bytes path, uint256 deadline); path = tokenIn|fee|token|fee|...|tokenOut
+const ROUTE_FEES = new Set([100, 500, 3000, 10000]);
+type Route = { tokens: `0x${string}`[]; fees: number[] };
+
+function validateRoute(
+  route: Route,
+  tokenIn: string,
+  tokenOut: string,
+  allowTokens: Set<string>,
+  allowPairs: Set<string>
+) {
+  const t = route.tokens.map((x) => getAddress(x));
+  if (t.length < 2 || t.length > 4) throw new Error("route must have 2-4 tokens");
+  if (route.fees.length !== t.length - 1) throw new Error("route fees must be tokens-1");
+  if (t[0] !== getAddress(tokenIn) || t[t.length - 1] !== getAddress(tokenOut)) throw new Error("route does not match tokenIn/tokenOut");
+  for (let i = 0; i < t.length - 1; i++) {
+    const f = route.fees[i];
+    if (!ROUTE_FEES.has(f)) throw new Error(`route fee not allowed: ${f}`);
+    if (allowTokens.size && (!allowTokens.has(t[i]) || !allowTokens.has(t[i + 1]))) throw new Error(`route token not allowed: ${t[i]} or ${t[i + 1]}`);
+    if (allowPairs.size && !allowPairs.has(`${t[i]}>${t[i + 1]}`)) throw new Error(`route hop not allowed: ${t[i]}>${t[i + 1]}`);
+  }
+  return t;
+}
+
+function encodeRouteData(route: Route, deadline: bigint): `0x${string}` {
+  const types: string[] = [];
+  const values: any[] = [];
+  route.tokens.forEach((tk, i) => {
+    types.push("address"); values.push(getAddress(tk));
+    if (i < route.fees.length) { types.push("uint24"); values.push(route.fees[i]); }
+  });
+  const packed = encodePacked(types as any, values as any);
+  return encodeAbiParameters([{ type: "bytes" }, { type: "uint256" }], [packed, deadline]);
+}
+
+function decodeRouteData(adapterData: `0x${string}`): Route {
+  const [packed] = decodeAbiParameters([{ type: "bytes" }, { type: "uint256" }], adapterData) as [`0x${string}`, bigint];
+  const hex = packed.slice(2);
+  const tokens: `0x${string}`[] = [];
+  const fees: number[] = [];
+  let i = 0;
+  tokens.push(getAddress(`0x${hex.slice(i, i + 40)}`)); i += 40;
+  while (i < hex.length) {
+    fees.push(parseInt(hex.slice(i, i + 6), 16)); i += 6;
+    tokens.push(getAddress(`0x${hex.slice(i, i + 40)}`)); i += 40;
+  }
+  if (i !== hex.length) throw new Error("malformed route");
+  return { tokens, fees };
+}
+
 // adapterData = abi.encode(uint24 fee, uint256 deadline)
 function abiEncodeFeeDeadline(fee: bigint, deadline: bigint): `0x${string}` {
   const feeHex = fee.toString(16).padStart(64, "0");
@@ -289,6 +341,7 @@ const BuildBody = z.object({
   minAmountOut: z.string().optional(),
   fee: z.number().optional(),
   adapter: z.string().optional(),
+  route: z.object({ tokens: z.array(z.string()).min(2).max(4), fees: z.array(z.number()).min(1).max(3) }).optional(),
 });
 
 // ---------------------------
@@ -355,6 +408,7 @@ const intentsDbPath = process.env.INTENTS_DB_PATH || "./data/intents.jsonl";
 const ALLOW_ADAPTERS = parseCsvAddrs(env.ALLOWED_ADAPTERS);
 const ALLOW_TOKENS = parseCsvAddrs(env.ALLOWED_TOKENS);
 const ALLOW_PAIRS = parsePairs(env.ALLOWED_PAIRS);
+const PATH_ADAPTER = process.env.PATH_ADAPTER ? getAddress(process.env.PATH_ADAPTER) : null;
 
 const relayerAccount = privateKeyToAccount(env.RELAYER_PK as `0x${string}`);
 
@@ -614,9 +668,13 @@ app.post("/v1/build-intent", async (req, res) => {
     if (nonce === 0n) throw new Error("Failed to generate unique nonce (try again)");
 
     const fee = BigInt(body.fee ?? 3000);
-    const adapter = getAddress(
-      body.adapter ?? process.env.ADAPTER ?? "0x631B038B3Cf7Ac5f513dC74750345E48beceBCC0"
-    );
+    const multiHop = !!body.route && body.route.tokens.length > 2;
+    if (multiHop && !PATH_ADAPTER) return sendJson(res, 400, { error: "multi-hop routes are not enabled" });
+    const adapter = multiHop
+      ? (PATH_ADAPTER as `0x${string}`)
+      : getAddress(body.adapter ?? process.env.ADAPTER ?? "0x631B038B3Cf7Ac5f513dC74750345E48beceBCC0");
+    const route: Route | null = multiHop ? { tokens: body.route!.tokens as `0x${string}`[], fees: body.route!.fees } : null;
+    if (route) validateRoute(route, body.tokenIn, body.tokenOut, ALLOW_TOKENS, ALLOW_PAIRS);
 
     const intent: SwapIntent = {
       signer: getAddress(body.signer),
@@ -627,11 +685,15 @@ app.post("/v1/build-intent", async (req, res) => {
       minAmountOut: BigInt(body.minAmountOut ?? "1"),
       deadline,
       nonce,
-      adapterData: abiEncodeFeeDeadline(fee, deadline),
+      adapterData: route ? encodeRouteData(route, deadline) : abiEncodeFeeDeadline(fee, deadline),
     };
 
-    // allowlists (adapter/tokens/pair)
-    ensureAllowed(intent, ALLOW_ADAPTERS, ALLOW_TOKENS, ALLOW_PAIRS);
+    // allowlists (adapter/tokens/pair); multi-hop: every hop was validated above
+    if (route) {
+      if (ALLOW_ADAPTERS.size && !ALLOW_ADAPTERS.has(intent.adapter)) throw new Error(`adapter not allowed: ${intent.adapter}`);
+    } else {
+      ensureAllowed(intent, ALLOW_ADAPTERS, ALLOW_TOKENS, ALLOW_PAIRS);
+    }
 
     // Nonce replay protection:
     // - allow RESERVED nonces (from /v1/build-intent)
@@ -693,8 +755,13 @@ app.post("/v1/execute", async (req, res) => {
       return sendJson(res, 400, { error: "Intent expired (deadline < now)" });
     }
 
-    // allowlists
-    ensureAllowed(intent, ALLOW_ADAPTERS, ALLOW_TOKENS, ALLOW_PAIRS);
+    // allowlists (multi-hop: decode the signed route and validate every hop)
+    if (PATH_ADAPTER && intent.adapter === PATH_ADAPTER) {
+      if (ALLOW_ADAPTERS.size && !ALLOW_ADAPTERS.has(intent.adapter)) throw new Error(`adapter not allowed: ${intent.adapter}`);
+      validateRoute(decodeRouteData(intent.adapterData), intent.tokenIn, intent.tokenOut, ALLOW_TOKENS, ALLOW_PAIRS);
+    } else {
+      ensureAllowed(intent, ALLOW_ADAPTERS, ALLOW_TOKENS, ALLOW_PAIRS);
+    }
 
     // nonce replay protection (USED = reject)
     if (nonceStore.isUsed(intent.signer, intent.nonce)) {
