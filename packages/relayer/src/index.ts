@@ -901,6 +901,7 @@ app.post("/v1/execute", async (req, res) => {
         if (decoded.eventName === "IntentExecuted") {
           const a: any = decoded.args;
           intentExecuted = {
+            logIndex: Number(log.logIndex),
             signer: a.signer,
             adapter: a.adapter,
             tokenIn: a.tokenIn,
@@ -920,6 +921,21 @@ app.post("/v1/execute", async (req, res) => {
     // Mark nonce used after success
     if (receipt.status === "success") {
       nonceStore.markUsed(intent.signer, intent.nonce);
+    }
+
+    // recordTradeNow: put the trade in history right away (the indexer adds the same row later; insert is idempotent)
+    if (receipt.status === "success" && intentExecuted) {
+      try {
+        const hdb = db ?? (globalThis as any).__simmaHistoryDb ?? ((globalThis as any).__simmaHistoryDb = openDb(dbPath));
+        hdb.stmts.intentInsert.run(
+          8453, Number(receipt.blockNumber), txHash, intentExecuted.logIndex,
+          intentExecuted.signer, intentExecuted.adapter, intentExecuted.tokenIn, intentExecuted.tokenOut,
+          intentExecuted.amountIn, intentExecuted.amountOut, intentExecuted.feePaid, intentExecuted.nonce,
+          Date.now()
+        );
+      } catch (err: any) {
+        console.error("history insert failed (indexer will add it):", String(err?.message || err).slice(0, 160));
+      }
     }
 
     return sendJson(res, 200, {
