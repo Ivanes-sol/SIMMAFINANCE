@@ -22,7 +22,8 @@ module.exports = {
       args: ["--import", "tsx", "src/indexIntentExecuted.ts"],
       env: {
         INDEX_STORE: "sqlite",
-        INDEX_SOURCE: "blockscout",
+        INDEX_SOURCE: "rpclogs",
+        INDEX_LOGS_RPC: "https://base-rpc.publicnode.com",
         RELAYER_DB_PATH: "./data/relayer.db",
         TRUST_PROXY: "false",
         CORS_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173",

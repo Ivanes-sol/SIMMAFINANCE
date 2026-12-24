@@ -294,11 +294,69 @@ async function mainBlockscout() {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// RPC log source (INDEX_SOURCE=rpclogs): eth_getLogs in INDEX_LOGS_CHUNK-block windows
+// (default 10,000) from INDEX_LOGS_RPC (comma list; default base-rpc.publicnode.com).
+// Idempotent inserts; re-scans the last INDEX_OVERLAP_BLOCKS when caught up. Errors are
+// logged (URLs scrubbed), the next source is tried, and the loop keeps going.
+// ---------------------------------------------------------------------------
+async function mainRpcLogs() {
+  const urls = (process.env.INDEX_LOGS_RPC ?? "https://base-rpc.publicnode.com").split(",").map((u) => u.trim()).filter(Boolean);
+  const chunk = BigInt(process.env.INDEX_LOGS_CHUNK ?? "10000");
+  const delayMs = Number(process.env.INDEX_CHUNK_DELAY_MS ?? "800");
+  const overlap = BigInt(process.env.INDEX_OVERLAP_BLOCKS ?? "50");
+  const sources = urls.map((u) => createPublicClient({ transport: http(u) }));
+  const scrub = (m: string) => m.replace(/https?:\/\/\S+/g, "<rpc>");
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let si = 0;
+  const s0 = indexStore === "sqlite" ? loadStateSqlite() : loadState();
+  let from = BigInt(s0?.lastProcessedBlock ?? env.INDEX_FROM_BLOCK ?? "0");
+  console.log("INDEXER_BOOT (rpclogs)", new Date().toISOString(), "settlement:", settlement, "from:", from.toString(), "sources:", sources.length);
+  while (true) {
+    try {
+      const src: any = sources[si % sources.length];
+      const head: bigint = await withTimeout(src.getBlockNumber(), 15000, "getBlockNumber");
+      if (from > head) { await sleep(pollSeconds * 1000); continue; }
+      const to = from + chunk - 1n > head ? head : from + chunk - 1n;
+      const logs: any[] = await withTimeout(src.getLogs({ address: settlement, event: intentExecutedEvent, fromBlock: from, toBlock: to }), 30000, "getLogs");
+      for (const l of logs) {
+        const a: any = l.args;
+        const row = {
+          chainId: 8453,
+          blockNumber: Number(l.blockNumber),
+          txHash: l.transactionHash,
+          logIndex: Number(l.logIndex),
+          signer: a.signer, adapter: a.adapter, tokenIn: a.tokenIn, tokenOut: a.tokenOut,
+          amountIn: a.amountIn.toString(), amountOut: a.amountOut.toString(),
+          feePaid: a.feePaid.toString(), nonce: a.nonce.toString(),
+        };
+        if (indexStore === "sqlite") writeIntentSqlite(row); else appendJsonl(row);
+        console.log("IntentExecuted", row.blockNumber, row.txHash);
+      }
+      const caughtUp = to >= head;
+      let next = to + 1n;
+      if (caughtUp) { const back = to + 1n - overlap; next = back > from ? back : from; }
+      if (indexStore === "sqlite") {
+        saveStateSqlite({ lastProcessedBlock: Number(next) });
+        db?.stmts.kvSet.run(KV_LAST_HEARTBEAT, String(Date.now()));
+      } else saveState({ lastProcessedBlock: Number(next) });
+      if (!caughtUp && Number(to) % 500000 < Number(chunk)) console.log("rpclogs progress:", to.toString(), "/", head.toString());
+      from = next;
+      await sleep(caughtUp ? pollSeconds * 1000 : delayMs);
+    } catch (e: any) {
+      console.error("rpclogs error (will retry):", scrub(String(e?.shortMessage || e?.message || e)).slice(0, 200));
+      si++;
+      await sleep(5000);
+    }
+  }
+}
+
 async function runForever() {
   // never exit on transient RPC/provider errors; back off and retry
   while (true) {
     try {
-      await (process.env.INDEX_SOURCE === "blockscout" ? mainBlockscout() : main());
+      await (process.env.INDEX_SOURCE === "rpclogs" ? mainRpcLogs() : process.env.INDEX_SOURCE === "blockscout" ? mainBlockscout() : main());
     } catch (e: any) {
       const msg = String(e?.message || e);
       console.error("indexer fatal:", msg.replace(/https?:\/\/\S+/g, "<rpc>"));
