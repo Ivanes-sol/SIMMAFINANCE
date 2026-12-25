@@ -342,6 +342,8 @@ const BuildBody = z.object({
   fee: z.number().optional(),
   adapter: z.string().optional(),
   route: z.object({ tokens: z.array(z.string()).min(2).max(4), fees: z.array(z.number()).min(1).max(3) }).optional(),
+  aggregator: z.boolean().optional(),
+  slippageBps: z.number().optional(),
 });
 
 // ---------------------------
@@ -409,6 +411,47 @@ const ALLOW_ADAPTERS = parseCsvAddrs(env.ALLOWED_ADAPTERS);
 const ALLOW_TOKENS = parseCsvAddrs(env.ALLOWED_TOKENS);
 const ALLOW_PAIRS = parsePairs(env.ALLOWED_PAIRS);
 const PATH_ADAPTER = process.env.PATH_ADAPTER ? getAddress(process.env.PATH_ADAPTER) : null;
+
+// ---- Aggregator routes (KyberSwap) via AggregatorAdapter ----
+const AGG_ADAPTER = process.env.AGG_ADAPTER ? getAddress(process.env.AGG_ADAPTER) : null;
+const AGG_ROUTERS = parseCsvAddrs(process.env.AGG_ROUTERS ?? "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5");
+const KYBER_BASE = process.env.KYBER_API ?? "https://aggregator-api.kyberswap.com/base/api/v1";
+const KYBER_HEADERS: Record<string, string> = { "x-client-id": process.env.KYBER_CLIENT_ID ?? "simma-finance", "content-type": "application/json" };
+const aggQuoteCache = new Map<string, { t: number; v: any }>();
+async function kyberFetch(url: string, init?: any): Promise<any> {
+  const ctl = new AbortController();
+  const tm = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const r = await fetch(url, { ...(init || {}), headers: KYBER_HEADERS, signal: ctl.signal });
+    const j: any = await r.json().catch(() => null);
+    if (!r.ok || !j || (j.code !== undefined && j.code !== 0)) throw new Error(`aggregator unavailable (${r.status}${j?.message ? ": " + String(j.message).slice(0, 80) : ""})`);
+    return j;
+  } finally {
+    clearTimeout(tm);
+  }
+}
+async function kyberRoute(tin: string, tout: string, amt: bigint) {
+  const key = `${tin}|${tout}|${amt}`;
+  const c = aggQuoteCache.get(key);
+  if (c && Date.now() - c.t < 5000) return c.v;
+  const j = await kyberFetch(`${KYBER_BASE}/routes?tokenIn=${tin}&tokenOut=${tout}&amountIn=${amt}`);
+  const rs = j?.data?.routeSummary;
+  if (!rs?.amountOut) throw new Error("aggregator returned no route");
+  const v = { routeSummary: rs, amountOut: BigInt(rs.amountOut), dexes: [...new Set(((rs.route || []) as any[]).flat().map((x: any) => x.exchange))] };
+  if (aggQuoteCache.size > 500) aggQuoteCache.clear();
+  aggQuoteCache.set(key, { t: Date.now(), v });
+  return v;
+}
+async function kyberBuild(tin: string, tout: string, amt: bigint, sender: string, recipient: string, slipBps: number, deadline: bigint) {
+  const r = await kyberRoute(tin, tout, amt);
+  const j = await kyberFetch(`${KYBER_BASE}/route/build`, {
+    method: "POST",
+    body: JSON.stringify({ routeSummary: r.routeSummary, sender, recipient, slippageTolerance: slipBps, deadline: Number(deadline) }),
+  });
+  const d = j?.data;
+  if (!d?.data || !d?.routerAddress || !d?.amountOut) throw new Error("aggregator build failed");
+  return { router: getAddress(d.routerAddress), data: d.data as `0x${string}`, amountOut: BigInt(d.amountOut), dexes: r.dexes };
+}
 
 const relayerAccount = privateKeyToAccount(env.RELAYER_PK as `0x${string}`);
 
@@ -639,6 +682,24 @@ app.get("/v1/recent-intents", async (req, res) => {
 
 
 // ---------------------------
+// Aggregator quote (KyberSwap), proxied so the browser needs no API access
+// GET /v1/agg-quote?tokenIn&tokenOut&amountIn
+app.get("/v1/agg-quote", async (req, res) => {
+  try {
+    if (!AGG_ADAPTER) return sendJson(res, 404, { error: "aggregator routes are not enabled" });
+    const tin = String(req.query.tokenIn || ""), tout = String(req.query.tokenOut || ""), amtS = String(req.query.amountIn || "");
+    if (!isAddress(tin) || !isAddress(tout) || !/^[0-9]{1,78}$/.test(amtS) || BigInt(amtS) === 0n) return sendJson(res, 400, { error: "bad query" });
+    const a = getAddress(tin), b = getAddress(tout);
+    if (a === b) return sendJson(res, 400, { error: "same token" });
+    if (ALLOW_TOKENS.size && (!ALLOW_TOKENS.has(a) || !ALLOW_TOKENS.has(b))) return sendJson(res, 400, { error: "token not allowed" });
+    const r = await kyberRoute(a, b, BigInt(amtS));
+    return sendJson(res, 200, { ok: true, amountOut: r.amountOut.toString(), dexes: r.dexes });
+  } catch (e: any) {
+    return sendJson(res, 502, { error: e?.message || String(e) });
+  }
+});
+
+// ---------------------------
 // Build intent (server-side policy only; client still signs)
 // POST /v1/build-intent
 // ---------------------------
@@ -668,9 +729,26 @@ app.post("/v1/build-intent", async (req, res) => {
     if (nonce === 0n) throw new Error("Failed to generate unique nonce (try again)");
 
     const fee = BigInt(body.fee ?? 3000);
-    const multiHop = !!body.route && body.route.tokens.length > 2;
+    const useAgg = !!body.aggregator;
+    if (useAgg && !AGG_ADAPTER) return sendJson(res, 400, { error: "aggregator routes are not enabled" });
+    let aggData: `0x${string}` | null = null;
+    if (useAgg) {
+      const tin = getAddress(body.tokenIn), tout = getAddress(body.tokenOut);
+      if (tin === tout) throw new Error("same token");
+      if (ALLOW_TOKENS.size && (!ALLOW_TOKENS.has(tin) || !ALLOW_TOKENS.has(tout))) throw new Error(`token not allowed: ${tin} or ${tout}`);
+      const slip = Math.min(Math.max(Math.round(body.slippageBps ?? 50), 1), 500);
+      const built = await kyberBuild(tin, tout, BigInt(body.amountIn), AGG_ADAPTER as string, settlement, slip, deadline);
+      if (!AGG_ROUTERS.has(built.router)) throw new Error(`aggregator router not allowed: ${built.router}`);
+      if (body.minAmountOut && built.amountOut < BigInt(body.minAmountOut)) {
+        return sendJson(res, 400, { error: "Price moved: the best route now returns less than your minimum. Please try again." });
+      }
+      aggData = encodeAbiParameters([{ type: "address" }, { type: "bytes" }, { type: "uint256" }], [built.router, built.data, deadline]);
+    }
+    const multiHop = !useAgg && !!body.route && body.route.tokens.length > 2;
     if (multiHop && !PATH_ADAPTER) return sendJson(res, 400, { error: "multi-hop routes are not enabled" });
-    const adapter = multiHop
+    const adapter = useAgg
+      ? (AGG_ADAPTER as `0x${string}`)
+      : multiHop
       ? (PATH_ADAPTER as `0x${string}`)
       : getAddress(body.adapter ?? process.env.ADAPTER ?? "0x631B038B3Cf7Ac5f513dC74750345E48beceBCC0");
     const route: Route | null = multiHop ? { tokens: body.route!.tokens as `0x${string}`[], fees: body.route!.fees } : null;
@@ -685,11 +763,11 @@ app.post("/v1/build-intent", async (req, res) => {
       minAmountOut: BigInt(body.minAmountOut ?? "1"),
       deadline,
       nonce,
-      adapterData: route ? encodeRouteData(route, deadline) : abiEncodeFeeDeadline(fee, deadline),
+      adapterData: aggData ?? (route ? encodeRouteData(route, deadline) : abiEncodeFeeDeadline(fee, deadline)),
     };
 
-    // allowlists (adapter/tokens/pair); multi-hop: every hop was validated above
-    if (route) {
+    // allowlists (adapter/tokens/pair); multi-hop: every hop was validated above; aggregator: tokens + router checked above
+    if (route || aggData) {
       if (ALLOW_ADAPTERS.size && !ALLOW_ADAPTERS.has(intent.adapter)) throw new Error(`adapter not allowed: ${intent.adapter}`);
     } else {
       ensureAllowed(intent, ALLOW_ADAPTERS, ALLOW_TOKENS, ALLOW_PAIRS);
@@ -756,7 +834,12 @@ app.post("/v1/execute", async (req, res) => {
     }
 
     // allowlists (multi-hop: decode the signed route and validate every hop)
-    if (PATH_ADAPTER && intent.adapter === PATH_ADAPTER) {
+    if (AGG_ADAPTER && intent.adapter === AGG_ADAPTER) {
+      if (ALLOW_ADAPTERS.size && !ALLOW_ADAPTERS.has(intent.adapter)) throw new Error(`adapter not allowed: ${intent.adapter}`);
+      if (ALLOW_TOKENS.size && (!ALLOW_TOKENS.has(intent.tokenIn) || !ALLOW_TOKENS.has(intent.tokenOut))) throw new Error(`token not allowed: ${intent.tokenIn} or ${intent.tokenOut}`);
+      const [aggRouter] = decodeAbiParameters([{ type: "address" }, { type: "bytes" }, { type: "uint256" }], intent.adapterData) as [`0x${string}`, `0x${string}`, bigint];
+      if (!AGG_ROUTERS.has(getAddress(aggRouter))) throw new Error(`aggregator router not allowed: ${aggRouter}`);
+    } else if (PATH_ADAPTER && intent.adapter === PATH_ADAPTER) {
       if (ALLOW_ADAPTERS.size && !ALLOW_ADAPTERS.has(intent.adapter)) throw new Error(`adapter not allowed: ${intent.adapter}`);
       validateRoute(decodeRouteData(intent.adapterData), intent.tokenIn, intent.tokenOut, ALLOW_TOKENS, ALLOW_PAIRS);
     } else {
