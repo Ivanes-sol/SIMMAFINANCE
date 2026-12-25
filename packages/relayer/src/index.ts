@@ -547,14 +547,14 @@ app.get("/v1/balances", async (req, res) => {
     for (const token of tokens) {
       const tokenAddr = getAddress(token);
 
-      const bal = (await publicClient.readContract({
+      const bal = (await (publicClient as any).readContract({
         address: tokenAddr as `0x${string}`,
         abi: erc20Abi,
         functionName: "balanceOf",
         args: [signer],
       })) as bigint;
 
-      const allow = (await publicClient.readContract({
+      const allow = (await (publicClient as any).readContract({
         address: tokenAddr as `0x${string}`,
         abi: erc20Abi,
         functionName: "allowance",
@@ -860,7 +860,7 @@ app.post("/v1/execute", async (req, res) => {
       salt: `0x${string}`;
 
     try {
-      const ret = (await publicClient.readContract({
+      const ret = (await (publicClient as any).readContract({
         address: settlement,
         abi: settlementViewAbi,
         functionName: "eip712Domain",
@@ -880,7 +880,7 @@ app.post("/v1/execute", async (req, res) => {
 
     let typeHash: `0x${string}`;
     try {
-      typeHash = (await publicClient.readContract({
+      typeHash = (await (publicClient as any).readContract({
         address: settlement,
         abi: settlementViewAbi,
         functionName: "SWAP_INTENT_TYPEHASH",
@@ -928,8 +928,8 @@ app.post("/v1/execute", async (req, res) => {
     // ---- Pre-flight: tokenIn balance + allowance (clear error instead of an on-chain revert)
     try {
       const [bal, allow] = await Promise.all([
-        publicClient.readContract({ address: intent.tokenIn, abi: erc20Abi, functionName: "balanceOf", args: [intent.signer] }) as Promise<bigint>,
-        publicClient.readContract({ address: intent.tokenIn, abi: erc20Abi, functionName: "allowance", args: [intent.signer, settlement] }) as Promise<bigint>,
+        (publicClient as any).readContract({ address: intent.tokenIn, abi: erc20Abi, functionName: "balanceOf", args: [intent.signer] }) as Promise<bigint>,
+        (publicClient as any).readContract({ address: intent.tokenIn, abi: erc20Abi, functionName: "allowance", args: [intent.signer, settlement] }) as Promise<bigint>,
       ]);
       if (bal < intent.amountIn) {
         return sendJson(res, 400, { error: "Insufficient balance: the wallet holds less of the input token than the swap amount", balance: bal.toString(), amountIn: intent.amountIn.toString() });
@@ -944,7 +944,7 @@ app.post("/v1/execute", async (req, res) => {
     // ---- Execute with relayer wallet
     let txHash: `0x${string}`;
     try {
-      txHash = await walletClient.writeContract({
+      txHash = await (walletClient as any).writeContract({
         address: settlement,
         abi: settlementViewAbi,
         functionName: "execute",
@@ -976,7 +976,7 @@ app.post("/v1/execute", async (req, res) => {
     try {
       for (const log of receipt.logs) {
         if (getAddress(log.address) !== getAddress(settlement)) continue;
-        const decoded = decodeEventLog({
+        const decoded: any = decodeEventLog({
           abi: [intentExecutedEvent],
           data: log.data,
           topics: log.topics,

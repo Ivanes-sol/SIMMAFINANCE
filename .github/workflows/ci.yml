@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main, relayer-production-snapshot]
+  pull_request:
+
+jobs:
+  contracts:
+    name: Contracts (build + unit tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+      - run: forge --version
+      - run: forge build
+      - run: forge test -vv --no-match-path "test/*.fork.t.sol"
+
+  contracts-fork:
+    name: Contracts (Base mainnet fork tests, informational)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: packages/contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+      - run: forge test -vv --match-path "test/*.fork.t.sol"
+        env:
+          BASE_RPC_URL: https://base-rpc.publicnode.com
+
+  relayer:
+    name: Relayer (typecheck)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/relayer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: packages/relayer/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npx tsc -p tsconfig.json --noEmit

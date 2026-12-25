@@ -317,7 +317,7 @@ const publicClient = createPublicClient({
 
 const settlement = getAddress(env.SETTLEMENT) as `0x${string}`;
 
-const dom = (await publicClient.readContract({
+const dom = (await (publicClient as any).readContract({
   address: settlement,
   abi: settlementViewAbi,
   functionName: "eip712Domain",
@@ -330,7 +330,7 @@ const chainIdOnContract = BigInt(dom[3]);
 const verifyingContract = getAddress(dom[4]) as `0x${string}`;
 const salt = dom[5] as `0x${string}`;
 
-const typeHash = (await publicClient.readContract({
+const typeHash = (await (publicClient as any).readContract({
   address: settlement,
   abi: settlementViewAbi,
   functionName: "SWAP_INTENT_TYPEHASH",

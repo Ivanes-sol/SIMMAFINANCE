@@ -43,13 +43,13 @@ function h(s: string) {
 }
 
 async function main() {
-  const typehash = (await client.readContract({
+  const typehash = (await (client as any).readContract({
     address: settlement,
     abi: settlementViewAbi,
     functionName: "SWAP_INTENT_TYPEHASH",
   })) as `0x${string}`;
 
-  const dom = (await client.readContract({
+  const dom = (await (client as any).readContract({
     address: settlement,
     abi: settlementViewAbi,
     functionName: "eip712Domain",

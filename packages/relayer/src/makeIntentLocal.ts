@@ -220,13 +220,13 @@ const intent: SwapIntent = {
 
 // Read domain + typehash from contract
 const [fields, name, version, chainIdOnContract, verifyingContract, salt] =
-  (await publicClient.readContract({
+  (await (publicClient as any).readContract({
     address: settlement,
     abi: settlementViewAbi,
     functionName: "eip712Domain",
   })) as any;
 
-const typeHash = (await publicClient.readContract({
+const typeHash = (await (publicClient as any).readContract({
   address: settlement,
   abi: settlementViewAbi,
   functionName: "SWAP_INTENT_TYPEHASH",
